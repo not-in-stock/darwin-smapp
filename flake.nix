@@ -42,7 +42,7 @@
           bundleIdentifier,
           bundleName,
           icon ? defaultIcon,
-          services, # attrset: { "com.foo.agent" = { command = "exec ..."; extraPlistKeys = {}; }; }
+          services, # attrset: { "com.foo.agent" = { command = "exec ..."; waitForPath = null; extraPlistKeys = {}; }; }
         }:
         let
           lib = nixpkgs.lib;
@@ -80,15 +80,29 @@
             else
               icon;
 
-          mkWrapperSrc = name: command:
-            pkgs.writeText "wrapper-${name}.c" ''
+          mkWrapperSrc = name: command: waitForPath:
+            pkgs.writeText "wrapper-${name}.c" (''
               #include <unistd.h>
+            '' + lib.optionalString (waitForPath != null) ''
+              #include <stdio.h>
+              #define WAIT_PATH ${builtins.toJSON waitForPath}
+              #define POLL_US   500000  /* 500 ms */
+              #define TIMEOUT_S 60
+            '' + ''
               int main() {
+            '' + lib.optionalString (waitForPath != null) ''
+                for (int i = 0; i < TIMEOUT_S * 1000000 / POLL_US; i++) {
+                  if (access(WAIT_PATH, X_OK) == 0) break;
+                  if (i == 0)
+                    fprintf(stderr, "darwin-smapp: waiting for %s ...\n", WAIT_PATH);
+                  usleep(POLL_US);
+                }
+            '' + ''
                 char *argv[] = {"/bin/sh", "-c", ${builtins.toJSON command}, NULL};
                 execv("/bin/sh", argv);
                 return 1;
               }
-            '';
+            '');
 
           mkServicePlist = name:
             let
@@ -154,7 +168,7 @@
               serviceCommands = builtins.concatStringsSep "\n" (map (name:
                 let
                   cfg = services.${name};
-                  wrapperSrc = mkWrapperSrc name cfg.command;
+                  wrapperSrc = mkWrapperSrc name cfg.command (cfg.waitForPath or null);
                 in ''
                   $CC -o "$BUNDLE/Contents/MacOS/${name}" ${wrapperSrc}
                   cp ${mkServicePlist name} "$BUNDLE/Contents/Library/LaunchAgents/${name}.plist"
@@ -215,6 +229,15 @@
                   options.command = lib.mkOption {
                     type = lib.types.str;
                     description = "Shell command to execute for this service.";
+                  };
+                  options.waitForPath = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Wait for this path to become executable before running the command.
+                      Useful when the executable lives on a volume that may not be mounted
+                      at login time (e.g. /nix on macOS APFS). Times out after 60 seconds.
+                    '';
                   };
                   options.extraPlistKeys = lib.mkOption {
                     type = lib.types.attrsOf lib.types.anything;
